@@ -38,6 +38,13 @@ cargo build --release
 
 El ejecutable queda en `target/release/cbt-dispatch` (`cbt-dispatch.exe` en Windows).
 
+### Modo portable
+
+Si junto al ejecutable existe una carpeta `portable`, la aplicación usa exclusivamente
+`portable/config/config.json`, `portable/assets/` y `portable/backups/`. Esto permite
+distribuir un ZIP con una configuración operativa determinada sin modificar el perfil
+del usuario. Si la carpeta no existe, se mantiene el almacenamiento normal en AppData.
+
 ### Linux (Debian/Ubuntu)
 
 ```bash

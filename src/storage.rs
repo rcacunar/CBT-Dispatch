@@ -9,6 +9,15 @@ use std::{
 use uuid::Uuid;
 
 fn app_dir() -> Result<PathBuf> {
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(executable_dir) = executable.parent()
+    {
+        let portable_dir = executable_dir.join("portable");
+        if portable_dir.is_dir() {
+            return Ok(portable_dir);
+        }
+    }
+
     let dirs = ProjectDirs::from("cl", "CBT", "CBT Dispatch")
         .context("No fue posible determinar la carpeta de configuración")?;
     dirs.config_dir()

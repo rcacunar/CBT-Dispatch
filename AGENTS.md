@@ -72,6 +72,8 @@ Contiene:
 
 El JSON guarda rutas relativas como `assets/<uuid>.png`. `storage::resolve_path` mantiene compatibilidad con rutas absolutas antiguas. Al seleccionar una imagen se copia, no se elimina el original. No incorpores el directorio de datos del usuario al repositorio.
 
+Si junto al ejecutable existe el directorio `portable/`, este reemplaza la raíz de AppData. Un paquete portable debe conservar `portable/config/config.json` y `portable/assets/`. El modo se activa por la existencia del directorio, sin argumentos adicionales.
+
 `cbt-dispatch.exe --reset-roster` respalda el JSON actual, reemplaza solamente los botones por el roster predeterminado y conserva dispositivos, COM y niveles.
 
 ## Reglas de interfaz
