@@ -33,6 +33,7 @@ pub struct DispatchApp {
 impl DispatchApp {
     pub fn new(cc: &eframe::CreationContext) -> Self {
         configure_style(&cc.egui_ctx);
+        egui_extras::install_image_loaders(&cc.egui_ctx);
         let (config, message) = match storage::load() {
             Ok(c) => (c, None),
             Err(e) => (
@@ -372,10 +373,12 @@ impl DispatchApp {
                 ui.set_min_size(Vec2::new(105.0, 116.0));
                 ui.set_max_width(115.0);
                 ui.vertical_centered(|ui| {
-                    if let Some(path) = &button.image_path {
-                        if let Some(texture) = load_texture(ctx, &mut self.textures, path) {
-                            ui.image((texture.id, Vec2::splat(48.0)));
-                        }
+                    let image_loaded = button
+                        .image_path
+                        .as_deref()
+                        .and_then(|path| load_texture(ctx, &mut self.textures, path));
+                    if let Some(texture) = image_loaded {
+                        ui.image((texture.id, Vec2::splat(48.0)));
                     } else {
                         ui.label(RichText::new("◆").size(30.0).color(Color32::from_rgb(
                             button.color[0],
