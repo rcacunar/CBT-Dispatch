@@ -24,6 +24,7 @@ Esta aplicación interviene en comunicaciones de emergencia. No cambies frecuenc
 - `src/main.rs`: inicio de eframe y comando de mantenimiento `--reset-roster`.
 - `src/app.rs`: estado de la aplicación, pantalla de despacho, configuración, tarjetas y PTT táctil.
 - `src/audio.rs`: síntesis QCII, streams CPAL, duplicación a salida de radio/monitor, micrófono y RTS.
+- `src/layout.rs`: diseñador visual de grupos, vista previa, arrastre, tamaños y presets.
 - `src/model.rs`: modelos serializables y roster inicial de 15 compañías más Comandancia.
 - `src/storage.rs`: JSON, importación de imágenes, rutas administradas y respaldos.
 
@@ -78,10 +79,11 @@ Si junto al ejecutable existe el directorio `portable/`, este reemplaza la raíz
 
 ## Reglas de interfaz
 
-- La vista principal divide Compañías y Otros tonos en dos columnas.
+- La vista principal distribuye Compañías y Otros tonos según `console_layout` sobre una cuadrícula de 12 x 12. Sin diseño guardado conserva dos columnas. El editor modifica el borrador y valida límites y superposiciones antes de guardar.
 - Una tarjeta debe conservar exactamente el mismo tamaño seleccionada o no.
 - La línea `ORDEN N` tiene espacio reservado incluso cuando está vacía.
-- El cálculo de columnas reserva 150 px por tarjeta, incluyendo margen y separación. Si cambian las dimensiones de la tarjeta, actualiza ambos valores juntos.
+- El cálculo de columnas usa el ancho de tarjeta configurado por grupo más 10 px de separación (150 px por defecto). La geometría de la tarjeta y el cálculo de columnas deben usar el mismo ancho.
+- PTT, corte y selección de canales quedan fuera del área de diseño; ningún grupo debe pintar ni capturar eventos sobre esos controles. Los grupos pequeños usan un área central desplazable para conservar tarjetas utilizables.
 - Los controles inferiores deben ser grandes y compatibles con uso táctil.
 - El estado TX debe ser evidente y el corte siempre accesible.
 

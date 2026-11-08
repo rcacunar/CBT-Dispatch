@@ -79,15 +79,27 @@ pub fn load() -> Result<AppConfig> {
     }
     let data =
         fs::read_to_string(&path).with_context(|| format!("No se pudo leer {}", path.display()))?;
-    serde_json::from_str(&data).context("La configuración guardada no es válida")
+    let mut config: AppConfig =
+        serde_json::from_str(&data).context("La configuración guardada no es válida")?;
+    config.ensure_channels();
+    Ok(config)
 }
 
 pub fn save(config: &AppConfig) -> Result<()> {
+    config.validate_channels().map_err(anyhow::Error::msg)?;
+    config.validate_layout().map_err(anyhow::Error::msg)?;
+    let mut config = config.clone();
+    config.ensure_console_layout();
+    // Retain the legacy fields in the JSON schema; channels are authoritative.
+    let first = &config.channels[0];
+    config.output_device = first.output_device.clone();
+    config.input_device = first.input_device.clone();
+    config.ptt_port = first.ptt_port.clone();
     let path = config_path()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let data = serde_json::to_string_pretty(config)?;
+    let data = serde_json::to_string_pretty(&config)?;
     fs::write(&path, data).with_context(|| format!("No se pudo guardar {}", path.display()))
 }
 
