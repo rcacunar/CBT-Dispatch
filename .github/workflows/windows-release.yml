@@ -1,0 +1,54 @@
+name: Publicar release de Windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Comprobar formato
+        run: cargo fmt --check
+
+      - name: Ejecutar pruebas
+        run: cargo test --locked --release
+
+      - name: Compilar ejecutable
+        run: cargo build --locked --release --bin cbt-dispatch
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cbt-dispatch-windows
+          path: target/release/cbt-dispatch.exe
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cbt-dispatch-windows
+          path: dist
+
+      - name: Crear release con el ejecutable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="windows-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" dist/cbt-dispatch.exe \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "CBT Dispatch para Windows · $tag" \
+            --generate-notes
