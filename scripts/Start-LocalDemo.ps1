@@ -19,12 +19,24 @@ if ($running) {
 
 if ($Rebuild -or !(Test-Path -LiteralPath $executable)) {
     Push-Location $projectRoot
+    $previousCMake = $env:CMAKE
     try {
+        # Visual Studio Build Tools can include CMake without adding it to PATH.
+        if (!$env:CMAKE -and !(Get-Command cmake -ErrorAction SilentlyContinue)) {
+            $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+            if (Test-Path -LiteralPath $vswhere) {
+                $bundledCMake = & $vswhere -latest -products '*' -find 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe' | Select-Object -First 1
+                if ($bundledCMake) {
+                    $env:CMAKE = $bundledCMake
+                }
+            }
+        }
         & cargo build --release --locked
         if ($LASTEXITCODE -ne 0) {
             throw 'No se pudo compilar CBT Dispatch.'
         }
     } finally {
+        $env:CMAKE = $previousCMake
         Pop-Location
     }
 }
@@ -43,7 +55,7 @@ $config.ptt_port = $null
 $json = $config | ConvertTo-Json -Depth 20
 [System.IO.File]::WriteAllText($configPath, $json, [System.Text.UTF8Encoding]::new($false))
 Write-Host "Configuracion demo portable: $configPath"
-Write-Host 'Modo demo activo: audio habilitado, puerto serial desactivado.'
+Write-Host 'Modo demo activo: audio local habilitado, COM y Zello Work desactivados.'
 
 if (!$PrepareOnly) {
     & $executable

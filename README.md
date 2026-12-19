@@ -9,23 +9,57 @@ Consola de despacho de escritorio para cuarteles de bomberos, escrita íntegrame
 - Crear, editar y eliminar botones desde Configuración.
 - Frecuencia y duración independientes para ambos tonos, más pausa opcional.
 - Imagen, nombre y descripción configurables por botón.
-- Canales seleccionables con entrada, salida de audio y puerto COM independientes.
-- Selección simultánea de uno o varios canales para tonos y voz, con volumen maestro.
-- PTT físico por RTS en un puerto COM configurable (COM4 por defecto).
-- Modo demo que desactiva por completo el uso del puerto COM.
+- Canales físicos con entrada, salida de audio y puerto serie independientes.
+- Canales Zello Work con usuario o Gateway, sin interfaz de radio adicional.
+- Despacho simultáneo de tonos QCII, WAV y voz por radio, por Zello o por ambos.
+- PTT físico por RTS en un puerto serie configurable (COM4 en Windows, sin asignar en Linux).
+- Modo demo con audio local, sin acceso a puertos serie ni a Zello Work.
 - Reproducción de “solo botones” sin abrir el micrófono; activa y libera PTT automáticamente salvo en modo demo.
 - Salidas simultáneas hacia los canales seleccionados y monitor del operador.
 - Micrófono abierto automáticamente después de los tonos, manteniendo PTT hasta el corte manual.
 - Configuración persistente por usuario en Windows y Linux.
 
-> Importante: antes de conectar la aplicación a un transmisor real, valida frecuencias, duración, nivel y procedimiento operativo con el plan de tonos y el técnico de radio de tu institución. La aplicación genera audio y puede activar PTT mediante RTS en el puerto serial configurado; el modo demo desactiva el acceso al puerto.
+> Antes de conectar la aplicación a un transmisor real, valida frecuencias, duración, nivel y procedimiento con el técnico de radio de tu institución. Usa un banco aislado y un canal de pruebas autorizado. El modo demo mantiene el audio local, que también podría activar un equipo con VOX.
+
+## Ejecutables para Windows y Fedora
+
+Descarga el archivo correspondiente de la [última versión en GitHub](https://github.com/rcacunar/CBT-Dispatch/releases/latest).
+Los paquetes incluyen solo el ejecutable. Conserva tu carpeta `portable/` si
+actualizas una instalación que la utiliza.
+
+- **Windows x64**. Ejecuta `cbt-dispatch.exe`. Si falta `VCRUNTIME140.dll`,
+  instala el redistribuible Microsoft Visual C++ x64.
+- **Fedora Workstation 44 o 45 x86_64**. Desde la carpeta de la descarga,
+  instala las bibliotecas y abre la consola con tu usuario de escritorio.
+
+```bash
+sudo dnf install alsa-lib opus systemd-libs libxkbcommon-x11 vulkan-loader
+tar -xzf cbt-dispatch-linux-x86_64.tar.gz
+./cbt-dispatch
+```
+
+La consola necesita un controlador gráfico compatible con wgpu. En equipos
+con controladores Mesa, el paquete Vulkan es `mesa-vulkan-drivers`.
+Para radio, asigna la tarjeta de audio y el puerto serie en **Configuración →
+Canales**. En Linux el puerto viene sin asignar. Revisa los permisos de tu
+usuario sobre el dispositivo, por ejemplo con `ls -l /dev/ttyUSB0`. Al migrar
+desde Windows vuelve a seleccionar las interfaces y el puerto en Linux.
+
+El [flujo de Linux](.github/workflows/rust-build-linux.yml) compila en Ubuntu
+24.04 y abre el mismo paquete en Fedora 44 y 45 con Xvfb y Mesa. La prueba
+verifica que aparezca la ventana en modo demo, con un perfil aislado.
+El [flujo de Windows](.github/workflows/rust-build-windows.yml) comprueba el
+ejecutable creando un perfil portable temporal. Ninguna prueba activa radios.
 
 ## Desarrollo
 
 Requiere Rust estable y las dependencias de sistema que usa `cpal`/`wgpu`.
 
 En Windows instala **Visual Studio Build Tools 2022** con la carga de trabajo
-**Desarrollo para el escritorio con C++** y luego Rust mediante `rustup`.
+**Desarrollo para el escritorio con C++**, las herramientas CMake para C++ y
+Rust estable MSVC mediante `rustup`. Usa la consola de desarrollador de Visual
+Studio o configura `CMAKE` con la ruta a `cmake.exe` para compilar Opus.
+El script de demostración también busca CMake mediante `vswhere`.
 
 ```powershell
 cargo run
@@ -34,7 +68,7 @@ cargo run
 Compilación optimizada:
 
 ```powershell
-cargo build --release
+cargo build --release --locked
 ```
 
 El ejecutable queda en `target/release/cbt-dispatch` (`cbt-dispatch.exe` en Windows).
@@ -44,14 +78,43 @@ El ejecutable queda en `target/release/cbt-dispatch` (`cbt-dispatch.exe` en Wind
 Si junto al ejecutable existe una carpeta `portable`, la aplicación usa exclusivamente
 `portable/config/config.json`, `portable/assets/` y `portable/backups/`. Esto permite
 distribuir un ZIP con una configuración operativa determinada sin modificar el perfil
-del usuario. Si la carpeta no existe, se mantiene el almacenamiento normal en AppData.
+del usuario. En su ausencia se usa el perfil del sistema operativo.
 
-### Linux (Debian/Ubuntu)
+### Linux (Fedora, Debian y Ubuntu)
+
+Instala Rust estable y Cargo. En Fedora instala las bibliotecas de desarrollo
+con el siguiente comando.
 
 ```bash
-sudo apt install build-essential pkg-config libasound2-dev libudev-dev
-cargo build --release
+sudo dnf install gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel systemd-devel opus-devel libxkbcommon-devel wayland-devel
 ```
+
+En Debian o Ubuntu usa los paquetes equivalentes.
+
+```bash
+sudo apt update
+sudo apt install build-essential pkg-config libasound2-dev libudev-dev libopus-dev libxkbcommon-dev libwayland-dev
+```
+
+Desde la raíz del repositorio ejecuta las pruebas y compila.
+
+```bash
+cargo test --release --locked
+cargo build --release --locked
+./target/release/cbt-dispatch
+```
+
+El ejecutable requiere las bibliotecas dinámicas de ALSA, udev y Opus
+(`libasound.so.2`, `libudev.so.1`, `libopus.so.0`) y un controlador gráfico
+compatible con wgpu. Si la distribución usa una versión de glibc más antigua
+que la requerida por el paquete, compila localmente con los comandos anteriores.
+
+En **Configuración → Canales**, elige los dispositivos de audio de Linux y
+el puerto del adaptador, por ejemplo `/dev/ttyUSB0` o `/dev/ttyACM0`. Los perfiles
+nuevos empiezan con **Sin PTT**. Comprueba los permisos del dispositivo serie
+con `ls -l`. En Debian y Ubuntu es habitual que el acceso requiera pertenecer a
+`dialout` y volver a iniciar sesión. Para un canal exclusivamente Zello basta
+el micrófono si se usa voz.
 
 ## Entorno local de Windows
 
@@ -123,6 +186,9 @@ por usuario. Los botones se identifican mediante UUID.
 | `src/main.rs` | Ventana de 1280 × 800, inicio de la aplicación y `--reset-roster`. |
 | `src/app.rs` | Pantallas de despacho y configuración, selección ordenada, tarjetas y controles PTT. |
 | `src/audio.rs` | Síntesis de tonos, WAV, streams de audio, monitor, voz y puerto serial. |
+| `src/zello/` | Sesiones WebSocket seguras por cuenta, permisos de transmisión por canal, audio Opus y reconexión. |
+| `src/ptt.rs` | Seguimiento de la pulsación original del ratón o dedo y liberación del PTT momentáneo. |
+| `src/layout.rs` | Diseño de grupos, dimensiones de las tarjetas y vista previa. |
 | `src/model.rs` | Configuración y botones serializables; catálogo inicial y valores predeterminados. |
 | `src/storage.rs` | Lectura/escritura JSON, recursos importados, modo portable y respaldos del roster. |
 
@@ -141,7 +207,11 @@ y se omite si coincide con alguna salida de radio. La apertura serial usa 9600 b
 inactivo y RTS activo para PTT; al detener o destruir el motor se liberan los
 streams y se intenta desactivar RTS/DTR.
 
-La configuración normal reside en `%APPDATA%\CBT\CBT Dispatch\`. El directorio
+La configuración normal reside en `%APPDATA%\CBT\CBT Dispatch\` en Windows y
+en `$XDG_CONFIG_HOME/cbtdispatch/` (por defecto `~/.config/cbtdispatch/`) en Linux.
+En instalaciones Linux antiguas revisa si el perfil estaba en `~/.config/config/config.json`.
+Para conservarlo, copia ese JSON de CBT Dispatch y sus recursos de `assets/` al
+nuevo perfil respetando las subcarpetas `config/` y `assets/`. El directorio
 `portable/` junto al ejecutable tiene prioridad. `--reset-roster` sustituye los
 botones por el catálogo inicial, conserva los demás ajustes y respalda el JSON
 anterior cuando existe.
@@ -149,8 +219,8 @@ anterior cuando existe.
 Las pruebas automatizadas cubren migración del JSON anterior, pulsaciones de
 mouse y táctiles, geometría de controles, segmentos QCII, múltiples salidas,
 remuestreo del micrófono y liberación de PTT ante fallos parciales. Los errores
-asíncronos de audio detienen todas las rutas y liberan los puertos en la siguiente
-actualización de la interfaz; no hay reconexión automática.
+asíncronos de CPAL detienen todas las rutas y liberan los puertos en la siguiente
+actualización de la interfaz. Los problemas de red se gestionan por separado.
 Hay avisos de APIs obsoletas de egui y no se incluye instalador. La validación de
 compilación e inicio en demo no certifica audio, niveles ni PTT con hardware de radio.
 
@@ -169,8 +239,8 @@ compilación e inicio en demo no certifica audio, niveles ni PTT con hardware de
 
 ## Uso de varios canales y distribución de botones
 
-En **Configuración → Canales de comunicación**, agrega canales y asigna a cada
-uno un nombre, salida hacia radio, entrada de voz y COM para RTS (o Sin PTT).
+En **Configuración → Canales → Agregar interfaz**, asigna a cada radio
+un nombre, salida de audio, entrada de voz y puerto para RTS (o Sin PTT).
 Un mismo micrófono puede alimentar varias salidas; cada entrada física se captura
 una sola vez. Seleccionar el dispositivo predeterminado usa el de Windows/Linux
 al iniciar la transmisión. Si un dispositivo elegido explícitamente no está
@@ -187,8 +257,8 @@ No asignes la misma salida física o el mismo COM a varios canales. También se
 comprueba la coincidencia entre una salida explícita y la predeterminada antes de
 activar PTT. Los dispositivos y streams se preparan primero; si falla la apertura
 o activación de algún COM, se liberan todos los puertos que ya se habían abierto.
-**Solo botones** espera a la salida más lenta antes de liberar los PTT.
-El modo demo desactiva los puertos de todos los canales y mantiene el audio.
+**Solo botones** libera los PTT al terminar las salidas locales. Una respuesta
+pendiente de Zello no prolonga la portadora de radio.
 
 Al cargar un JSON anterior se crea Canal 1 conservando entrada, salida y COM.
 La migración se guarda al pulsar **Guardar cambios**. Las frecuencias, tiempos,
@@ -210,6 +280,50 @@ el mismo nombre pueden elegirse por separado. En las listas aparecen como
 resuelve automáticamente si identifica un dispositivo único; si hay varios,
 se solicita volver a elegirlo en Configuración.
 
+
+### Configurar y usar Zello Work
+
+1. Asigna un usuario o una cuenta Gateway al canal de Zello Work con permiso
+   para transmitir. Dedica la cuenta a esta consola y evita iniciar sesión con
+   ella desde otro cliente. Consulta la [guía de Gateway de Zello](https://support.zello.com/zw/using-zello-bridge-with-radio-gateways).
+2. Abre **Configuración → Canales → Agregar Zello Work**. También puedes cambiar
+   el tipo de un canal existente a **Zello Work** para usar solo canales digitales.
+3. Escribe el nombre que verás en la consola, la red (por ejemplo, `brigada`,
+   sin URL), el usuario o Gateway, el nombre exacto del canal y la contraseña.
+   Elige el mismo micrófono en todos los canales para compartir la voz.
+4. Pulsa **Guardar cambios**. La contraseña se mantiene en memoria por cuenta
+   y queda fuera del JSON y de los respaldos. Al volver a abrir la consola, usa
+   **Ingresar contraseña de Zello** y guarda. En modo demo no hay conexión.
+5. Con el modo demo desactivado y en un entorno autorizado, espera **En línea**.
+   Selecciona los destinos en la consola. Para despachar por dos radios y Zello,
+   marca los tres botones. Para enviar solo por Zello, deja marcado únicamente
+   su botón. Los canales sin marcar quedan fuera del despacho.
+
+**Reproducir y abrir PTT** envía la secuencia completa de QCII y WAV y después
+la voz, sin soltar el PTT entre tonos y micrófono. **Solo botones** termina al
+final del audio. **Mantener para hablar** envía voz mientras mantienes pulsado.
+**Cortar transmisión** interrumpe el envío a todos los destinos. Si se suelta
+el botón antes de que Zello confirme el inicio, se descarta el audio pendiente.
+
+El canal muestra **Iniciando** al solicitar el turno y **TX** cuando Zello lo
+concede. Si hay un problema de red o se deniega el turno, la consola indica
+los canales afectados y continúa por las rutas disponibles. Sin ningún destino
+disponible se cancela el envío. Al recuperar la conexión, la consola espera un
+nuevo despacho y descarta los envíos anteriores.
+
+La integración usa la [Channel API de Zello Work](https://github.com/zelloptt/zello-channel-api/blob/main/API.md)
+para transmitir audio a canales de grupo. Cada cuenta abre una conexión WSS y
+cada canal seleccionado solicita su propio flujo Opus mono de 48 kHz, en paquetes
+de 20 ms. Se usa la misma secuencia de audio que en radio. Los móviles oyen el
+tren de tonos como audio. La decodificación QCII corresponde a los receptores RF.
+La red y el búfer de cada terminal pueden introducir retardo. **TX** indica la
+autorización del servidor y no confirma la reproducción en cada Android.
+La consola no retransmite mensajes entrantes de Zello hacia las radios.
+
+Las pruebas usan un servidor WebSocket en memoria y salidas de radio simuladas.
+Verifican la codificación y decodificación Opus, respuestas tardías o denegadas,
+la liberación del PTT y la coincidencia de QCII, WAV y voz antes de codificar.
+La validación final requiere un canal de prueba, un móvil y un banco de radio.
 
 ### Verificación de canales y PTT (29 de octubre de 2026)
 

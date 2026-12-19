@@ -4,12 +4,17 @@ mod layout;
 mod model;
 mod ptt;
 mod storage;
+mod zello;
 
 use app::DispatchApp;
 use egui::ViewportBuilder;
 
 fn main() -> eframe::Result {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    // A WebSocket frame trace would include the Zello login and voice packets.
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+        .filter_module("tungstenite", log::LevelFilter::Off)
+        .filter_module("tokio_tungstenite", log::LevelFilter::Off)
+        .init();
 
     if std::env::args().any(|argument| argument == "--reset-roster") {
         match storage::reset_button_roster() {

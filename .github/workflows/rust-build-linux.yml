@@ -1,0 +1,76 @@
+name: CBT Dispatch para Linux
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Instalar bibliotecas de audio y dispositivos
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libasound2-dev libudev-dev libopus-dev libxkbcommon-dev libwayland-dev
+      - name: Comprobar formato
+        run: cargo fmt --check
+      - name: Ejecutar pruebas sin equipos de radio
+        run: cargo test --release --locked
+      - name: Compilar para Linux x86_64
+        run: cargo build --release --locked --bin cbt-dispatch
+      - name: Empaquetar el ejecutable con permiso de ejecución
+        run: tar --owner=0 --group=0 --numeric-owner -czf cbt-dispatch-linux-x86_64.tar.gz -C target/release cbt-dispatch
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cbt-dispatch-linux-x86_64
+          path: cbt-dispatch-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  fedora:
+    needs: linux
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [44, 45]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cbt-dispatch-linux-x86_64
+          path: package
+      - name: Verificar la ventana de la consola en Fedora ${{ matrix.version }}
+        run: |
+          docker run --rm -i -v "$PWD/package:/package:ro" \
+            quay.io/fedora/fedora:${{ matrix.version }} bash -seu <<'FEDORA'
+          cat /etc/fedora-release
+          dnf -y --setopt=install_weak_deps=False install tar gzip alsa-lib opus systemd-libs \
+            libX11 libXcursor libXi libXrandr libXinerama libxkbcommon-x11 \
+            xorg-x11-server-Xvfb xorg-x11-xauth xdotool mesa-vulkan-drivers vulkan-loader
+          cd "$(mktemp -d)"
+          tar -xzf /package/cbt-dispatch-linux-x86_64.tar.gz
+          test -x ./cbt-dispatch
+          ldd ./cbt-dispatch
+          mkdir portable
+          ./cbt-dispatch --reset-roster
+          sed -i '/"demo_mode"/s/false/true/' portable/config/config.json
+          grep -q '"demo_mode": true' portable/config/config.json
+          export XDG_RUNTIME_DIR="$PWD"
+          export VK_DRIVER_FILES="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n1)"
+          xvfb-run -a bash -eu <<'GUI'
+          ./cbt-dispatch &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          timeout 30s xdotool search --sync --onlyvisible --name '^CBT Dispatch$' getwindowname
+          sleep 2
+          kill -0 "$pid"
+          GUI
+          FEDORA

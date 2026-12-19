@@ -20,6 +20,11 @@ fn app_dir() -> Result<PathBuf> {
 
     let dirs = ProjectDirs::from("cl", "CBT", "CBT Dispatch")
         .context("No fue posible determinar la carpeta de configuración")?;
+    // Only Windows appends a "config" component to the application directory.
+    // On Linux the parent would be the shared XDG_CONFIG_HOME of all apps.
+    #[cfg(not(windows))]
+    return Ok(dirs.config_dir().to_path_buf());
+    #[cfg(windows)]
     dirs.config_dir()
         .parent()
         .map(Path::to_path_buf)
@@ -90,11 +95,15 @@ pub fn save(config: &AppConfig) -> Result<()> {
     config.validate_layout().map_err(anyhow::Error::msg)?;
     let mut config = config.clone();
     config.ensure_console_layout();
-    // Retain the legacy fields in the JSON schema; channels are authoritative.
-    let first = &config.channels[0];
-    config.output_device = first.output_device.clone();
-    config.input_device = first.input_device.clone();
-    config.ptt_port = first.ptt_port.clone();
+    // Legacy versions only understand physical routes. Never expose a stale COM
+    // assignment when the last radio has been converted to a Zello channel.
+    let radio = config
+        .channels
+        .iter()
+        .find(|channel| channel.zello.is_none());
+    config.output_device = radio.and_then(|c| c.output_device.clone());
+    config.input_device = radio.and_then(|c| c.input_device.clone());
+    config.ptt_port = radio.and_then(|c| c.ptt_port.clone());
     let path = config_path()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

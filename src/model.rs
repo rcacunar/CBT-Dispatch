@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +103,44 @@ impl Default for DispatchButton {
     }
 }
 
+/// Only routing data is persisted. Passwords belong to the running session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ZelloConfig {
+    pub network: String,
+    pub username: String,
+    pub channel: String,
+}
+
+impl ZelloConfig {
+    pub fn account(&self) -> (String, String) {
+        (
+            self.network.to_ascii_lowercase(),
+            self.username.to_lowercase(),
+        )
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        // The network is a single path component of the fixed Zello Work endpoint.
+        if self.network.is_empty()
+            || !self
+                .network
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err("Escribe solo el nombre de la red Zello Work, sin URL ni espacios".into());
+        }
+        for (name, value) in [("usuario", &self.username), ("canal", &self.channel)] {
+            if value.is_empty() || value.trim() != value || value.chars().any(char::is_control) {
+                return Err(format!(
+                    "El {name} de Zello Work debe tener un nombre válido sin espacios en los extremos"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CommunicationChannel {
@@ -111,6 +149,13 @@ pub struct CommunicationChannel {
     pub output_device: Option<String>,
     pub input_device: Option<String>,
     pub ptt_port: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zello: Option<ZelloConfig>,
+}
+
+fn default_ptt_port() -> Option<String> {
+    // Do not guess which /dev/tty* device controls a radio.
+    cfg!(windows).then(|| "COM4".to_owned())
 }
 
 impl Default for CommunicationChannel {
@@ -120,7 +165,8 @@ impl Default for CommunicationChannel {
             name: "Canal 1".into(),
             output_device: None,
             input_device: None,
-            ptt_port: Some("COM4".into()),
+            ptt_port: default_ptt_port(),
+            zello: None,
         }
     }
 }
@@ -227,6 +273,14 @@ impl AppConfig {
                 ..Default::default()
             });
         }
+        // Older JSON without a port inherits the physical channel default.
+        // A digital route can never own that line, even if an old field is present.
+        for channel in &mut self.channels {
+            if channel.zello.is_some() {
+                channel.output_device = None;
+                channel.ptt_port = None;
+            }
+        }
     }
 
     pub fn validate_channels(&self) -> Result<(), String> {
@@ -237,6 +291,8 @@ impl AppConfig {
         let mut names = HashSet::new();
         let mut outputs = HashSet::new();
         let mut ports = HashSet::new();
+        let mut zello_destinations = HashSet::new();
+        let mut zello_counts = HashMap::new();
         for channel in &self.channels {
             if channel.name.trim().is_empty() {
                 return Err("Todos los canales deben tener nombre".into());
@@ -250,14 +306,39 @@ impl AppConfig {
                     channel.name
                 ));
             }
+            if let Some(zello) = &channel.zello {
+                zello
+                    .validate()
+                    .map_err(|error| format!("{} · {error}", channel.name))?;
+                if !zello_destinations.insert((
+                    zello.network.to_ascii_lowercase(),
+                    zello.channel.to_lowercase(),
+                )) {
+                    return Err(format!(
+                        "El canal Zello Work '{}' está repetido en la red '{}'",
+                        zello.channel, zello.network
+                    ));
+                }
+                let count = zello_counts.entry(zello.account()).or_insert(0);
+                *count += 1;
+                if *count > 100 {
+                    return Err(format!(
+                        "La cuenta '{}' admite hasta 100 canales de Zello Work por sesión",
+                        zello.username
+                    ));
+                }
+            }
             for (label, value) in [
-                ("salida", &channel.output_device),
                 ("entrada", &channel.input_device),
+                ("salida", &channel.output_device),
                 ("puerto PTT", &channel.ptt_port),
             ] {
                 if value.as_ref().is_some_and(|value| value.trim().is_empty()) {
                     return Err(format!("El {label} de '{}' está vacío", channel.name));
                 }
+            }
+            if channel.zello.is_some() {
+                continue;
             }
             if let Some(output) = &channel.output_device
                 && !outputs.insert(output.clone())
@@ -429,7 +510,7 @@ impl Default for AppConfig {
             output_device: None,
             monitor_device: None,
             input_device: None,
-            ptt_port: Some("COM4".into()),
+            ptt_port: default_ptt_port(),
             demo_mode: false,
             ptt_prekey_ms: 300,
             master_volume: 0.7,
@@ -587,6 +668,70 @@ mod tests {
         let mut config: AppConfig = serde_json::from_str(r#"{"ptt_port":null}"#).unwrap();
         config.ensure_channels();
         assert!(config.channels[0].ptt_port.is_none());
+        assert!(config.channels[0].zello.is_none());
+    }
+
+    #[test]
+    fn zello_channels_ignore_legacy_radio_defaults_and_preserve_the_microphone() {
+        let mut config: AppConfig = serde_json::from_str(
+            r#"{
+            "ptt_port":"COM8",
+            "channels":[{"name":"Móviles","input_device":"Mic USB",
+                "zello":{"network":"cbt","username":"central","channel":"Despacho general"}}]
+        }"#,
+        )
+        .unwrap();
+        config.ensure_channels();
+        assert!(config.validate_channels().is_ok());
+        let saved = serde_json::to_string(&config).unwrap();
+        let loaded: AppConfig = serde_json::from_str(&saved).unwrap();
+        let channel = &loaded.channels[0];
+        assert_eq!(channel.zello, config.channels[0].zello);
+        assert!(channel.ptt_port.is_none());
+        assert!(channel.output_device.is_none());
+        assert_eq!(channel.input_device.as_deref(), Some("Mic USB"));
+    }
+
+    #[test]
+    fn zello_rejects_duplicate_destinations_and_malformed_networks() {
+        let mut config = AppConfig::default();
+        for (name, channel) in [("Móviles", "General"), ("Guardia", "Comandancia")] {
+            config.channels.push(CommunicationChannel {
+                name: name.into(),
+                zello: Some(ZelloConfig {
+                    network: "CBT".into(),
+                    username: "Central".into(),
+                    channel: channel.into(),
+                }),
+                ptt_port: None,
+                ..Default::default()
+            });
+        }
+        assert!(config.validate_channels().is_ok());
+        let second = config.channels[2].zello.as_mut().unwrap();
+        second.network = "cbt".into();
+        second.username = "Otro".into();
+        second.channel = "GENERAL".into();
+        assert!(config.validate_channels().unwrap_err().contains("repetido"));
+        let second = config.channels[2].zello.as_mut().unwrap();
+        for invalid in [
+            "",
+            "https://ejemplo",
+            "cbt/extra",
+            "cbt?otra",
+            "..",
+            "a b",
+            "cbt#",
+        ] {
+            second.network = invalid.into();
+            assert!(second.validate().is_err());
+        }
+        second.network = "cbt-sur".into();
+        second.username.clear();
+        assert!(second.validate().is_err());
+        second.username = "Central".into();
+        second.channel = " ".into();
+        assert!(second.validate().is_err());
     }
 
     #[test]
@@ -601,8 +746,20 @@ mod tests {
     }
 
     #[test]
+    fn default_serial_port_is_platform_specific_and_preserves_explicit_ports() {
+        let cfg = AppConfig::default();
+        let expected = if cfg!(windows) { Some("COM4") } else { None };
+        assert_eq!(cfg.ptt_port.as_deref(), expected);
+        assert_eq!(cfg.channels[0].ptt_port.as_deref(), expected);
+        let mut saved: AppConfig = serde_json::from_str(r#"{"ptt_port":"/dev/ttyUSB3"}"#).unwrap();
+        saved.ensure_channels();
+        assert_eq!(saved.channels[0].ptt_port.as_deref(), Some("/dev/ttyUSB3"));
+    }
+
+    #[test]
     fn channel_configuration_rejects_shared_ptt_ports_case_insensitively() {
         let mut config = AppConfig::default();
+        config.channels[0].ptt_port = Some("COM4".into());
         config.channels.push(CommunicationChannel {
             name: "Canal 2".into(),
             ptt_port: Some("com4".into()),

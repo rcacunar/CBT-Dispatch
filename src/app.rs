@@ -3,7 +3,7 @@ use crate::{
     layout::LayoutEditor,
     model::{
         AppConfig, ButtonGroup, ButtonMode, CONSOLE_GRID, CommunicationChannel, DispatchButton,
-        GroupLayout,
+        GroupLayout, ZelloConfig,
     },
     ptt::HoldToTalk,
     storage,
@@ -23,12 +23,18 @@ enum Screen {
 enum SettingsTab {
     #[default]
     General,
+    Channels,
     Layout,
 }
+
+// Kept outside AppConfig and TransmissionConfig, including their serialized/debug forms.
+type SessionPasswords = HashMap<(String, String), String>;
 
 pub struct DispatchApp {
     config: AppConfig,
     draft: AppConfig,
+    passwords: SessionPasswords,
+    draft_passwords: SessionPasswords,
     screen: Screen,
     settings_tab: SettingsTab,
     layout_editor: LayoutEditor,
@@ -57,6 +63,9 @@ impl DispatchApp {
                 Some((format!("Se usó la configuración inicial: {e}"), true)),
             ),
         };
+        let mut audio = AudioEngine::new();
+        let passwords = SessionPasswords::new();
+        audio.configure_zello(&config, &passwords);
         Self {
             selected_channels: config
                 .channels
@@ -67,12 +76,14 @@ impl DispatchApp {
             ptt_hold: HoldToTalk::default(),
             draft: config.clone(),
             config,
+            passwords,
+            draft_passwords: SessionPasswords::new(),
             screen: Screen::Dispatch,
             settings_tab: SettingsTab::General,
             layout_editor: LayoutEditor::default(),
             selected: vec![],
             editing: None,
-            audio: AudioEngine::new(),
+            audio,
             output_devices: AudioEngine::output_devices(),
             input_devices: AudioEngine::input_devices(),
             serial_ports: AudioEngine::serial_ports(),
@@ -81,6 +92,36 @@ impl DispatchApp {
             message,
             manual_ptt: false,
         }
+    }
+
+    fn open_settings(&mut self, tab: SettingsTab) {
+        self.ptt_hold.cancel();
+        self.draft = self.config.clone();
+        self.draft_passwords = self.passwords.clone();
+        self.settings_tab = tab;
+        self.screen = Screen::Settings;
+        self.message = None;
+    }
+
+    fn apply_saved_settings(&mut self) {
+        self.config = self.draft.clone();
+        self.passwords = std::mem::take(&mut self.draft_passwords);
+        self.passwords.retain(|account, password| {
+            !password.is_empty()
+                && self.config.channels.iter().any(|channel| {
+                    channel
+                        .zello
+                        .as_ref()
+                        .is_some_and(|zello| zello.account() == *account)
+                })
+        });
+        self.audio.configure_zello(&self.config, &self.passwords);
+        self.selected_channels
+            .retain(|id| self.config.channels.iter().any(|channel| channel.id == *id));
+        self.selected
+            .retain(|id| self.config.buttons.iter().any(|button| button.id == *id));
+        self.message = Some(("Configuración guardada".into(), false));
+        self.screen = Screen::Dispatch;
     }
 
     fn play(&mut self) {
@@ -97,7 +138,7 @@ impl DispatchApp {
         match self.audio.start_transmission(&sequence, settings) {
             Ok(()) => {
                 self.message = Some((
-                    format!("PTT activo · transmitiendo {} llamado(s)", sequence.len()),
+                    format!("Despacho iniciado · {} llamado(s)", sequence.len()),
                     false,
                 ))
             }
@@ -125,7 +166,7 @@ impl DispatchApp {
                     if self.config.demo_mode {
                         format!("Reproduciendo {} botón(es), sin PTT (demo)", sequence.len())
                     } else {
-                        format!("PTT activo · reproduciendo {} botón(es)", sequence.len())
+                        format!("Reproduciendo {} botón(es)", sequence.len())
                     },
                     false,
                 ))
@@ -199,10 +240,7 @@ impl DispatchApp {
                             )
                             .clicked()
                         {
-                            self.ptt_hold.cancel();
-                            self.draft = self.config.clone();
-                            self.settings_tab = SettingsTab::General;
-                            self.screen = Screen::Settings;
+                            self.open_settings(SettingsTab::General);
                         }
                         if ui
                             .add_enabled(
@@ -212,10 +250,7 @@ impl DispatchApp {
                             )
                             .clicked()
                         {
-                            self.ptt_hold.cancel();
-                            self.draft = self.config.clone();
-                            self.settings_tab = SettingsTab::Layout;
-                            self.screen = Screen::Settings;
+                            self.open_settings(SettingsTab::Layout);
                         }
                         let status = if self.audio.is_transmitting() {
                             format!("●  {}", self.audio.phase_label())
@@ -242,7 +277,9 @@ impl DispatchApp {
                     let ptt = ui.push_id("manual_ptt", |ui| {
                         ui.add_enabled_ui(available, |ui| {
                             ui.add_sized([280.0, 60.0], egui::Button::new(
-                                RichText::new(if self.manual_ptt { "🎙  HABLANDO…" } else { "🎙  MANTENER PARA HABLAR" })
+                                RichText::new(if !self.manual_ptt { "🎙  MANTENER PARA HABLAR" }
+                                    else if self.audio.phase_label() == "INICIANDO ZELLO" { "🎙  INICIANDO ZELLO…" }
+                                    else { "🎙  HABLANDO…" })
                                     .strong().size(16.0))
                                 .fill(Color32::from_rgb(if self.manual_ptt {235} else {173}, 36, 43)))
                         }).inner
@@ -260,7 +297,7 @@ impl DispatchApp {
                         self.audio.stop();
                         self.manual_ptt = false;
                         self.ptt_hold.cancel();
-                        self.message = Some(("PTT liberado en todos los canales".into(), false));
+                        self.message = Some(("Transmisión detenida".into(), false));
                     }
                     ui.label(format!("{} botón(es)\n{} canal(es)", self.selected.len(), self.selected_channels.len()));
                 });
@@ -282,25 +319,7 @@ impl DispatchApp {
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Canales de comunicación");
-            ui.label("Selecciona uno o varios canales para tonos y voz.");
-            ui.add_enabled_ui(!self.audio.is_transmitting(), |ui| {
-                egui::ScrollArea::vertical().id_salt("channel_scroll").max_height(104.0).show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for channel in &self.config.channels {
-                        let selected = self.selected_channels.contains(&channel.id);
-                        let label = format!("{} {}", if selected { "[X]" } else { "[ ]" }, channel.name);
-                        if ui.add_sized([150.0, 46.0], egui::Button::new(RichText::new(label).strong())
-                            .selected(selected)).clicked() {
-                            if selected { self.selected_channels.retain(|id| *id != channel.id); }
-                            else { self.selected_channels.push(channel.id); }
-                        }
-                    }
-                });
-                });
-            });
-            if self.selected_channels.is_empty() { ui.colored_label(Color32::YELLOW, "Selecciona al menos un canal para transmitir."); }
-            if self.config.demo_mode { ui.colored_label(Color32::LIGHT_BLUE, "DEMO · sin acceso a puertos COM"); }
+            self.channel_buttons(ui);
             ui.separator();
             ui.heading("Despachos disponibles");
             ui.label("Selecciona en orden, reproduce los tonos y habla cuando aparezca MICRÓFONO ABIERTO.");
@@ -328,6 +347,109 @@ impl DispatchApp {
             }
             });
         });
+    }
+
+    fn channel_buttons(&mut self, ui: &mut egui::Ui) {
+        let idle = !self.audio.is_transmitting();
+        let missing_password = !self.config.demo_mode
+            && self
+                .config
+                .channels
+                .iter()
+                .filter_map(|c| c.zello.as_ref())
+                .any(|z| !self.passwords.contains_key(&z.account()));
+        ui.horizontal(|ui| {
+            ui.heading("Canales de comunicación");
+            if missing_password
+                && ui
+                    .add_enabled(idle, egui::Button::new("Ingresar contraseña de Zello"))
+                    .clicked()
+            {
+                self.open_settings(SettingsTab::Channels);
+            }
+            self.inline_message(ui);
+        });
+        ui.label("Selecciona uno o varios canales para tonos y voz.");
+        ui.add_enabled_ui(idle, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("channel_scroll")
+                .max_height(106.0)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for channel in &self.config.channels {
+                            let selected = self.selected_channels.contains(&channel.id);
+                            let mut label = format!(
+                                "{} {}",
+                                if selected { "[X]" } else { "[ ]" },
+                                channel.name
+                            );
+                            let mut width = 150.0;
+                            let mut color = Color32::WHITE;
+                            if channel.zello.is_some() {
+                                let (status, error) = self.audio.zello_status(channel.id);
+                                label.push_str(&format!("\nZello · {status}"));
+                                width = 182.0;
+                                color = if error {
+                                    Color32::from_rgb(255, 188, 108)
+                                } else {
+                                    Color32::LIGHT_BLUE
+                                };
+                            }
+                            let response = ui.add_sized(
+                                [width, 46.0],
+                                egui::Button::new(RichText::new(label).strong().color(color))
+                                    .selected(selected),
+                            );
+                            if response.clicked() {
+                                if selected {
+                                    self.selected_channels.retain(|id| *id != channel.id);
+                                } else {
+                                    self.selected_channels.push(channel.id);
+                                }
+                            }
+                            if let Some(zello) = &channel.zello {
+                                let mut info =
+                                    format!("Zello Work · {} / {}", zello.network, zello.channel);
+                                if let Some(detail) = self.audio.zello_detail(channel.id) {
+                                    info.push_str(&format!("\n{detail}"));
+                                }
+                                response.on_hover_text(info);
+                            }
+                        }
+                    });
+                });
+        });
+        if let Some(warning) = self.audio.zello_warning() {
+            let text = RichText::new(&warning)
+                .strong()
+                .color(Color32::from_rgb(255, 170, 90));
+            ui.add(egui::Label::new(text).truncate())
+                .on_hover_text(warning);
+        }
+        if self.selected_channels.is_empty() {
+            ui.colored_label(
+                Color32::YELLOW,
+                "Selecciona al menos un canal para transmitir.",
+            );
+        }
+        if self.config.demo_mode {
+            ui.colored_label(
+                Color32::LIGHT_BLUE,
+                "DEMO · sin acceso a puertos COM ni a Zello Work",
+            );
+        }
+    }
+
+    fn inline_message(&self, ui: &mut egui::Ui) {
+        if let Some((message, error)) = &self.message {
+            let color = if *error {
+                Color32::from_rgb(255, 135, 135)
+            } else {
+                Color32::from_rgb(125, 213, 157)
+            };
+            ui.add(egui::Label::new(RichText::new(message).color(color)).truncate())
+                .on_hover_text(message);
+        }
     }
 
     fn dispatch_group(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, layout: &GroupLayout) {
@@ -473,6 +595,8 @@ impl DispatchApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("←  Volver").clicked() {
+                        self.draft_passwords.clear();
+                        self.message = None;
                         self.screen = Screen::Dispatch;
                     }
                     ui.heading(RichText::new("Configuración").color(Color32::WHITE));
@@ -482,17 +606,7 @@ impl DispatchApp {
                             .clicked()
                         {
                             match storage::save(&self.draft) {
-                                Ok(()) => {
-                                    self.config = self.draft.clone();
-                                    self.selected_channels.retain(|id| {
-                                        self.config.channels.iter().any(|channel| channel.id == *id)
-                                    });
-                                    self.selected.retain(|id| {
-                                        self.config.buttons.iter().any(|button| button.id == *id)
-                                    });
-                                    self.message = Some(("Configuración guardada".into(), false));
-                                    self.screen = Screen::Dispatch;
-                                }
+                                Ok(()) => self.apply_saved_settings(),
                                 Err(e) => self.message = Some((format!("{e:#}"), true)),
                             }
                         }
@@ -505,13 +619,30 @@ impl DispatchApp {
                         SettingsTab::General,
                         "General y botones",
                     );
+                    ui.selectable_value(&mut self.settings_tab, SettingsTab::Channels, "Canales");
                     ui.selectable_value(
                         &mut self.settings_tab,
                         SettingsTab::Layout,
                         "Diseño de la consola",
                     );
                 });
+                if let Some((message, true)) = &self.message {
+                    ui.colored_label(Color32::from_rgb(255, 135, 135), message);
+                }
             });
+        if self.screen != Screen::Settings {
+            return;
+        }
+        if self.settings_tab == SettingsTab::Channels {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("channel_editor")
+                    .show(ui, |ui| {
+                        self.channels_editor(ui);
+                    });
+            });
+            return;
+        }
         if self.settings_tab == SettingsTab::Layout {
             egui::CentralPanel::default().show(ctx, |ui| {
                 self.layout_editor.show(ui, &mut self.draft);
@@ -587,22 +718,16 @@ impl DispatchApp {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add_space(12.0); ui.heading("General");
                 ui.horizontal(|ui| { ui.label("Nombre del cuartel:"); ui.text_edit_singleline(&mut self.draft.station_name); });
-                self.channels_editor(ui);
+                if ui.button("Configurar canales de radio y Zello Work").clicked() {
+                    self.settings_tab = SettingsTab::Channels;
+                }
                 device_selector(ui,"monitor_output","Monitor del operador:",&mut self.draft.monitor_device,&self.output_devices,"Desactivado");
                 ui.label("El monitor reproduce el primer canal seleccionado de la lista.");
-                if ui.button("Actualizar dispositivos").clicked() {
-                    self.output_devices = AudioEngine::output_devices();
-                    self.input_devices = AudioEngine::input_devices();
-                    self.serial_ports = AudioEngine::serial_ports();
-                }
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.draft.demo_mode, "Modo demo (no usar puerto COM)");
-                    ui.label(RichText::new("El audio funciona normalmente, pero RTS nunca se activa.").color(Color32::GRAY));
-                });
+                self.device_controls(ui);
                 ui.horizontal(|ui| { ui.label("Pre-key PTT:"); ui.add(egui::DragValue::new(&mut self.draft.ptt_prekey_ms).range(100..=2000).suffix(" ms")); });
                 ui.horizontal(|ui| { ui.label("Volumen de tonos:"); ui.add(egui::Slider::new(&mut self.draft.master_volume, 0.0..=1.0)); });
                 ui.horizontal(|ui| { ui.label("Ganancia de micrófono:"); ui.add(egui::Slider::new(&mut self.draft.microphone_volume, 0.0..=2.0)); });
-                ui.label(RichText::new("La salida hacia radio y el monitor reciben tonos y, después, el audio del micrófono.").color(Color32::GRAY));
+                ui.label(RichText::new("Los canales seleccionados reciben tonos y archivos WAV en orden y luego la voz del micrófono.").color(Color32::GRAY));
                 ui.separator();
                 ui.heading("Diseño de la consola");
                 ui.label("Reordena tarjetas dentro del grupo con Subir/Bajar en la lista. Para mover o redimensionar grupos y tarjetas, abre el diseñador.");
@@ -613,17 +738,84 @@ impl DispatchApp {
         });
     }
 
+    fn device_controls(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Actualizar dispositivos").clicked() {
+                self.output_devices = AudioEngine::output_devices();
+                self.input_devices = AudioEngine::input_devices();
+                self.serial_ports = AudioEngine::serial_ports();
+            }
+            ui.checkbox(&mut self.draft.demo_mode, "Modo demo");
+            ui.weak("En demo solo se reproduce audio local. COM y Zello quedan desactivados.");
+        });
+    }
+
+    fn add_channel(&mut self, zello: bool) -> Uuid {
+        let mut number = self.draft.channels.len() + 1;
+        let prefix = if zello { "Zello" } else { "Canal" };
+        while self
+            .draft
+            .channels
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(&format!("{prefix} {number}")))
+        {
+            number += 1;
+        }
+        let channel = CommunicationChannel {
+            name: format!("{prefix} {number}"),
+            input_device: self
+                .draft
+                .channels
+                .first()
+                .and_then(|c| c.input_device.clone()),
+            ptt_port: None,
+            zello: zello.then(ZelloConfig::default),
+            ..Default::default()
+        };
+        let id = channel.id;
+        self.draft.channels.push(channel);
+        id
+    }
+
     fn channels_editor(&mut self, ui: &mut egui::Ui) {
         ui.heading("Canales de comunicación");
-        ui.label("Cada canal tiene su salida, entrada de voz y puerto PTT. Un mismo micrófono puede alimentar varios canales.");
+        ui.label("Puedes combinar radios y Zello Work. Elige el mismo micrófono para enviar la misma voz a todos los destinos.");
+        self.device_controls(ui);
+        let mut added = None;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_sized([168.0, 38.0], egui::Button::new("＋ Agregar interfaz"))
+                .clicked()
+            {
+                added = Some(self.add_channel(false));
+            }
+            if ui
+                .add_sized([184.0, 38.0], egui::Button::new("＋ Agregar Zello Work"))
+                .clicked()
+            {
+                added = Some(self.add_channel(true));
+            }
+        });
+        if self.draft.channels.iter().any(|c| c.zello.is_some()) {
+            ui.label("Usa un usuario o Gateway de Zello Work asignado al canal con permiso para transmitir. Guarda los cambios para conectar.");
+            ui.weak("La contraseña se comparte entre los canales de la misma cuenta y se pide cada vez que abres la consola.");
+        }
         let mut remove = None;
         let can_remove = self.draft.channels.len() > 1;
         for (index, channel) in self.draft.channels.iter_mut().enumerate() {
             ui.push_id(channel.id, |ui| {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Nombre:");
-                        ui.text_edit_singleline(&mut channel.name);
+                let frame = egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(format!("Canal {}", index + 1));
+                        let mut digital = channel.zello.is_some();
+                        ui.selectable_value(&mut digital, false, "Interfaz física");
+                        ui.selectable_value(&mut digital, true, "Zello Work");
+                        if digital != channel.zello.is_some() {
+                            channel.zello = digital.then(ZelloConfig::default);
+                            channel.ptt_port = None;
+                            channel.output_device = None;
+                        }
                         if ui
                             .add_enabled(can_remove, egui::Button::new("Eliminar canal"))
                             .clicked()
@@ -631,14 +823,48 @@ impl DispatchApp {
                             remove = Some(index);
                         }
                     });
-                    device_selector(
-                        ui,
-                        "output",
-                        "Salida hacia radio:",
-                        &mut channel.output_device,
-                        &self.output_devices,
-                        "Predeterminada del sistema",
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Nombre en consola");
+                        ui.text_edit_singleline(&mut channel.name);
+                    });
+                    if let Some(zello) = channel.zello.as_mut() {
+                        zello_fields(ui, zello, &mut self.draft_passwords);
+                        if self
+                            .config
+                            .channels
+                            .iter()
+                            .any(|c| c.id == channel.id && c.zello.as_ref() == Some(zello))
+                            && let Some(detail) = self.audio.zello_detail(channel.id)
+                        {
+                            ui.colored_label(Color32::from_rgb(255, 188, 108), detail);
+                        }
+                    } else {
+                        device_selector(
+                            ui,
+                            "output",
+                            "Salida hacia radio:",
+                            &mut channel.output_device,
+                            &self.output_devices,
+                            "Predeterminada del sistema",
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("Puerto PTT (RTS):");
+                            let selected =
+                                channel.ptt_port.clone().unwrap_or_else(|| "Sin PTT".into());
+                            egui::ComboBox::from_id_salt("port")
+                                .selected_text(selected)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut channel.ptt_port, None, "Sin PTT");
+                                    for port in &self.serial_ports {
+                                        ui.selectable_value(
+                                            &mut channel.ptt_port,
+                                            Some(port.clone()),
+                                            port,
+                                        );
+                                    }
+                                });
+                        });
+                    }
                     device_selector(
                         ui,
                         "input",
@@ -647,43 +873,14 @@ impl DispatchApp {
                         &self.input_devices,
                         "Predeterminada del sistema",
                     );
-                    ui.horizontal(|ui| {
-                        ui.label("Puerto PTT (RTS):");
-                        let selected = channel.ptt_port.clone().unwrap_or_else(|| "Sin PTT".into());
-                        egui::ComboBox::from_id_salt("port")
-                            .selected_text(selected)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut channel.ptt_port, None, "Sin PTT");
-                                for port in &self.serial_ports {
-                                    ui.selectable_value(
-                                        &mut channel.ptt_port,
-                                        Some(port.clone()),
-                                        port,
-                                    );
-                                }
-                            });
-                    });
                 });
+                if added == Some(channel.id) {
+                    frame.response.scroll_to_me(Some(egui::Align::Center));
+                }
             });
         }
         if let Some(index) = remove {
             self.draft.channels.remove(index);
-        }
-        if ui.button("＋ Agregar canal").clicked() {
-            let mut number = self.draft.channels.len() + 1;
-            while self
-                .draft
-                .channels
-                .iter()
-                .any(|c| c.name == format!("Canal {number}"))
-            {
-                number += 1;
-            }
-            self.draft.channels.push(CommunicationChannel {
-                name: format!("Canal {number}"),
-                ptt_port: None,
-                ..Default::default()
-            });
         }
         if let Err(error) = self.draft.validate_channels() {
             ui.colored_label(Color32::YELLOW, error);
@@ -866,31 +1063,60 @@ impl eframe::App for DispatchApp {
         // cleanup and this check, while serial ports still need to be released.
         if self.audio.needs_polling() {
             ctx.request_repaint_after(std::time::Duration::from_millis(20));
+        } else if !self.config.demo_mode && self.config.channels.iter().any(|c| c.zello.is_some()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         match self.screen {
             Screen::Dispatch => self.dispatch_ui(&ctx),
             Screen::Settings => self.settings_ui(&ctx),
         }
-        if let Some((message, error)) = &self.message {
-            let color = if *error {
-                Color32::from_rgb(220, 70, 75)
-            } else {
-                Color32::from_rgb(54, 145, 89)
-            };
-            egui::Area::new("toast".into())
-                .interactable(false)
-                .anchor(egui::Align2::RIGHT_TOP, [-20.0, 75.0])
-                .show(&ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(color)
-                        .corner_radius(8)
-                        .inner_margin(12)
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(message).color(Color32::WHITE));
-                        });
-                });
-        }
     }
+}
+
+fn zello_fields(ui: &mut egui::Ui, zello: &mut ZelloConfig, passwords: &mut SessionPasswords) {
+    egui::Grid::new(ui.id().with("zello_fields"))
+        .num_columns(2)
+        .spacing([16.0, 8.0])
+        .show(ui, |ui| {
+            for (caption, value, hint) in [
+                (
+                    "Red de Zello Work",
+                    &mut zello.network,
+                    "Nombre de red, sin URL",
+                ),
+                (
+                    "Usuario o Gateway",
+                    &mut zello.username,
+                    "Usuario de la consola",
+                ),
+                (
+                    "Canal de Zello",
+                    &mut zello.channel,
+                    "Nombre exacto del canal",
+                ),
+            ] {
+                ui.label(caption);
+                ui.add(egui::TextEdit::singleline(value).hint_text(hint));
+                ui.end_row();
+            }
+            ui.label("Contraseña de sesión");
+            if zello.network.trim().is_empty() || zello.username.trim().is_empty() {
+                ui.weak("Completa la red y el usuario");
+            } else {
+                let account = zello.account();
+                let id = ui.id().with(&account);
+                let password = passwords.entry(account).or_default();
+                let mut edit = egui::TextEdit::singleline(password)
+                    .id(id)
+                    .password(true)
+                    .hint_text("Solo para esta sesión")
+                    .show(ui);
+                // The text editor otherwise retains an undo history after cancel or logout.
+                edit.state.clear_undoer();
+                edit.state.store(ui.ctx(), id);
+            }
+            ui.end_row();
+        });
 }
 
 fn configure_style(ctx: &egui::Context) {
@@ -970,6 +1196,8 @@ mod tests {
             selected_channels: vec![config.channels[0].id],
             draft: config.clone(),
             config,
+            passwords: SessionPasswords::new(),
+            draft_passwords: SessionPasswords::new(),
             screen: Screen::Dispatch,
             settings_tab: SettingsTab::General,
             layout_editor: LayoutEditor::default(),
@@ -1182,6 +1410,122 @@ mod tests {
             "Disabled controls attempted to start audio"
         );
         assert!(!app.audio.is_transmitting());
+    }
+
+    fn zello_channel(name: &str) -> CommunicationChannel {
+        CommunicationChannel {
+            name: name.into(),
+            ptt_port: None,
+            zello: Some(ZelloConfig {
+                network: "cbt".into(),
+                username: "Central".into(),
+                channel: name.into(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn operators_can_select_radios_alone_with_zello_or_zello_alone() {
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        let mut app = app();
+        app.config.channels.push(CommunicationChannel {
+            name: "Apoyo".into(),
+            ptt_port: Some("COM5".into()),
+            ..Default::default()
+        });
+        app.config.channels.push(zello_channel("Móviles"));
+        app.audio.configure_zello(&app.config, &app.passwords);
+        let size = Vec2::new(900.0, 600.0);
+        for _ in 0..2 {
+            render(&mut app, &ctx, size, vec![]);
+        }
+        let toggle = |app: &mut DispatchApp, label: &str| {
+            let output = render(app, &ctx, size, vec![]);
+            click(app, &ctx, size, label_rect(&output, label).center());
+        };
+        toggle(&mut app, "[ ] Apoyo");
+        assert_eq!(app.transmission_settings().channels.len(), 2);
+        toggle(&mut app, "[ ] Móviles\nZello · Demo");
+        let mixed = app.transmission_settings();
+        assert_eq!(mixed.channels.len(), 3);
+        assert!(mixed.channels[2].zello.is_some());
+        toggle(&mut app, "[X] Canal 1");
+        toggle(&mut app, "[X] Apoyo");
+        let digital = app.transmission_settings();
+        assert_eq!(digital.channels.len(), 1);
+        assert!(digital.channels[0].zello.is_some());
+        assert!(digital.channels[0].ptt_port.is_none());
+        assert!(!app.audio.needs_polling());
+    }
+
+    #[test]
+    fn zello_settings_share_session_secrets_and_discard_unsaved_edits() {
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        let mut app = app();
+        let size = Vec2::new(1000.0, 900.0);
+        app.open_settings(SettingsTab::Channels);
+        app.draft.channels = vec![zello_channel("General"), zello_channel("Apoyo")];
+        let key = app.draft.channels[0].zello.as_ref().unwrap().account();
+        app.draft_passwords
+            .insert(key.clone(), "clave-solo-de-sesion".into());
+        app.apply_saved_settings();
+        app.open_settings(SettingsTab::Channels);
+        assert_eq!(app.draft_passwords.len(), 1);
+        assert!(
+            !serde_json::to_string(&app.config)
+                .unwrap()
+                .contains("clave-solo-de-sesion")
+        );
+        app.draft_passwords
+            .insert(key.clone(), "clave-descarte".into());
+        for _ in 0..2 {
+            render(&mut app, &ctx, size, vec![]);
+        }
+        let output = render(&mut app, &ctx, size, vec![]);
+        label_rect(&output, "Contraseña de sesión");
+        assert!(
+            !shapes(&output)
+                .iter()
+                .any(|s| matches!(s, Shape::Text(t) if t.galley.text().contains("clave-descarte")))
+        );
+        click(
+            &mut app,
+            &ctx,
+            size,
+            label_rect(&output, "←  Volver").center(),
+        );
+        assert!(app.draft_passwords.is_empty());
+        assert_eq!(app.passwords[&key], "clave-solo-de-sesion");
+        app.open_settings(SettingsTab::Channels);
+        app.draft_passwords.clear();
+        app.apply_saved_settings();
+        assert!(app.passwords.is_empty());
+    }
+
+    #[test]
+    fn switching_kind_never_inherits_a_radio_port_or_output() {
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        let mut app = app();
+        app.config.channels[0].ptt_port = Some("COM4".into());
+        app.config.channels[0].output_device = Some("Radio USB".into());
+        app.open_settings(SettingsTab::Channels);
+        let size = Vec2::new(900.0, 600.0);
+        for target in ["Zello Work", "Interfaz física"] {
+            for _ in 0..2 {
+                render(&mut app, &ctx, size, vec![]);
+            }
+            let output = render(&mut app, &ctx, size, vec![]);
+            click(&mut app, &ctx, size, label_rect(&output, target).center());
+            let draft = &app.draft.channels[0];
+            assert_eq!(draft.zello.is_some(), target == "Zello Work");
+            assert!(draft.ptt_port.is_none() && draft.output_device.is_none());
+        }
+        assert_eq!(app.config.channels[0].ptt_port.as_deref(), Some("COM4"));
+        assert!(app.config.channels[0].zello.is_none());
     }
 
     #[test]

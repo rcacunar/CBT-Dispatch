@@ -1,4 +1,4 @@
-name: Build Rust
+name: CBT Dispatch para Windows
 
 on:
   push:
@@ -9,14 +9,32 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   build:
-
-    runs-on: windows-latest
-
+    runs-on: windows-2022
     steps:
-    - uses: actions/checkout@v4
-    - name: Build
-      run: cargo build --verbose
-    - name: Run tests
-      run: cargo test --verbose
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Comprobar formato
+        run: cargo fmt --check
+      - name: Ejecutar pruebas sin equipos de radio
+        run: cargo test --locked --release
+      - name: Compilar para Windows x64
+        run: cargo build --locked --release --bin cbt-dispatch
+      - name: Verificar el ejecutable con un perfil aislado
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path target/release/portable -ErrorAction Stop
+          & ./target/release/cbt-dispatch.exe --reset-roster
+          if (!(Test-Path -LiteralPath target/release/portable/config/config.json)) {
+            throw "El ejecutable no creó el perfil de prueba."
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cbt-dispatch-windows-x86_64
+          path: target/release/cbt-dispatch.exe
+          if-no-files-found: error

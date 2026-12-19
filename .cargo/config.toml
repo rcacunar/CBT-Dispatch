@@ -1,0 +1,4 @@
+[env]
+# The vendored libopus project declares compatibility with older CMake releases.
+# This also allows it to build with CMake 4 on the Windows release runner.
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"

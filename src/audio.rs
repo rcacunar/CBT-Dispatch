@@ -9,10 +9,12 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig};
 use parking_lot::Mutex;
 use serialport::SerialPort;
+use uuid::Uuid;
 
 use crate::{
-    model::{ButtonMode, CommunicationChannel, DispatchButton},
-    storage,
+    model::{AppConfig, ButtonMode, CommunicationChannel, DispatchButton},
+    storage, zello,
+    zello::{TxState, Zello},
 };
 
 const PHASE_IDLE: u8 = 0;
@@ -75,6 +77,45 @@ struct OutputProgress {
     completed_buttons: AtomicUsize,
 }
 
+struct DigitalOutput {
+    id: Uuid,
+    name: String,
+    progress: Arc<OutputProgress>,
+    tx: zello::Transmission,
+}
+
+enum Destination {
+    Physical(Device),
+    Digital(Uuid, String, zello::Target),
+}
+
+impl OutputState {
+    fn prepare(
+        selected: &[DispatchButton],
+        settings: &TransmissionConfig,
+        rate: usize,
+        open_microphone: bool,
+        use_ptt: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            segments: button_segments(
+                selected,
+                rate,
+                if use_ptt { settings.prekey_ms } else { 0 },
+            )?,
+            segment: 0,
+            position: 0,
+            phase_radians: 0.0,
+            tone_volume: settings.tone_volume.clamp(0.0, 1.0) * 0.45,
+            microphone_volume: settings.microphone_volume.clamp(0.0, 2.0),
+            microphone_started: false,
+            completed_buttons: 0,
+            mic_queue: Arc::new(Mutex::new(VecDeque::with_capacity(rate))),
+            open_microphone,
+        })
+    }
+}
+
 trait PttControl {
     fn set_dtr(&mut self, active: bool) -> Result<()>;
     fn set_rts(&mut self, active: bool) -> Result<()>;
@@ -132,6 +173,11 @@ pub struct AudioEngine {
     error: Arc<Mutex<Option<String>>>,
     progress: Vec<Arc<OutputProgress>>,
     open_microphone: bool,
+    zello: Zello,
+    digital: Vec<DigitalOutput>,
+    skipped: Vec<String>,
+    has_radio: bool,
+    demo: bool,
 }
 
 impl AudioEngine {
@@ -144,7 +190,49 @@ impl AudioEngine {
             error: Arc::new(Mutex::new(None)),
             progress: vec![],
             open_microphone: false,
+            zello: Zello::default(),
+            digital: Vec::new(),
+            skipped: Vec::new(),
+            has_radio: false,
+            demo: false,
         }
+    }
+
+    pub fn configure_zello(
+        &mut self,
+        config: &AppConfig,
+        passwords: &HashMap<(String, String), String>,
+    ) {
+        self.digital.clear();
+        self.skipped.clear();
+        self.zello.configure(config, passwords);
+    }
+
+    pub fn zello_status(&self, id: Uuid) -> (String, bool) {
+        if !self.demo
+            && let Some(out) = self.digital.iter().find(|out| out.id == id)
+        {
+            match out.tx.state() {
+                TxState::Pending => return ("Iniciando".into(), false),
+                TxState::Live => return ("TX".into(), false),
+                _ => (),
+            }
+        }
+        self.zello.status(id)
+    }
+
+    pub fn zello_detail(&self, id: Uuid) -> Option<String> {
+        self.zello.detail(id)
+    }
+
+    pub fn zello_warning(&self) -> Option<String> {
+        let mut errors = self.skipped.clone();
+        for out in &self.digital {
+            if let TxState::Failed(reason) = out.tx.state() {
+                errors.push(format!("{} · {reason}", out.name));
+            }
+        }
+        (!errors.is_empty()).then(|| format!("Zello · envío incompleto en {}", errors.join(" / ")))
     }
 
     pub fn output_devices() -> Vec<AudioDeviceChoice> {
@@ -164,7 +252,10 @@ impl AudioEngine {
         self.transmitting.load(Ordering::Relaxed)
     }
     pub fn needs_polling(&self) -> bool {
-        !self.output_streams.is_empty() || !self.input_streams.is_empty() || !self.serial.is_empty()
+        !self.output_streams.is_empty()
+            || !self.input_streams.is_empty()
+            || !self.serial.is_empty()
+            || (!self.digital.is_empty() && self.is_transmitting())
     }
     pub fn take_error(&mut self) -> Option<String> {
         let error = self.error.lock().take();
@@ -174,10 +265,27 @@ impl AudioEngine {
         error
     }
     pub fn completed_buttons(&self) -> usize {
+        // The local monitor alone cannot confirm a dispatch to a remote channel.
+        if !self.has_radio
+            && !self.digital.is_empty()
+            && self
+                .digital
+                .iter()
+                .all(|out| matches!(out.tx.state(), TxState::Failed(_) | TxState::Cancelled))
+        {
+            return 0;
+        }
         // A card remains selected until every output has completed its pair/audio.
         self.progress
             .iter()
             .map(|p| p.completed_buttons.load(Ordering::Relaxed))
+            .chain(self.digital.iter().filter_map(|out| match out.tx.state() {
+                TxState::Pending => Some(0),
+                TxState::Live | TxState::Finished => {
+                    Some(out.progress.completed_buttons.load(Ordering::Relaxed))
+                }
+                _ => None,
+            }))
             .min()
             .unwrap_or(0)
     }
@@ -185,25 +293,46 @@ impl AudioEngine {
         if !self.is_transmitting() {
             return "LISTO";
         }
-        if self
-            .progress
-            .iter()
-            .any(|p| p.phase.load(Ordering::Relaxed) == PHASE_TONES)
+        if !self.has_radio
+            && self
+                .digital
+                .iter()
+                .any(|out| matches!(out.tx.state(), TxState::Pending))
+            && !self
+                .digital
+                .iter()
+                .any(|out| matches!(out.tx.state(), TxState::Live))
         {
+            return "INICIANDO ZELLO";
+        }
+        let has_phase = |phase| {
+            self.progress
+                .iter()
+                .any(|p| p.phase.load(Ordering::Relaxed) == phase)
+                || self.digital.iter().any(|out| {
+                    matches!(out.tx.state(), TxState::Live | TxState::Pending)
+                        && out.progress.phase.load(Ordering::Relaxed) == phase
+                })
+        };
+        if has_phase(PHASE_TONES) {
             "ENVIANDO TONOS"
-        } else if self
-            .progress
-            .iter()
-            .any(|p| p.phase.load(Ordering::Relaxed) == PHASE_MICROPHONE)
-        {
+        } else if has_phase(PHASE_MICROPHONE) {
             "MICRÓFONO ABIERTO"
         } else {
-            "LISTO"
+            "FINALIZANDO"
         }
     }
 
     pub fn stop(&mut self) {
         self.transmitting.store(false, Ordering::Relaxed);
+        for out in &self.digital {
+            if out.tx.cancel() {
+                self.skipped.push(format!(
+                    "{} · se cortó antes de que Zello autorizara la transmisión",
+                    out.name
+                ));
+            }
+        }
         self.input_streams.clear();
         self.output_streams.clear();
         self.serial.clear();
@@ -250,11 +379,35 @@ impl AudioEngine {
     }
 
     pub fn finish_if_complete(&mut self) {
-        if self.error.lock().is_some()
-            || (!self.is_transmitting() && self.needs_polling())
-            || (self.is_transmitting() && !self.open_microphone && outputs_finished(&self.progress))
-        {
+        if self.error.lock().is_some() || (!self.is_transmitting() && self.needs_polling()) {
             self.stop();
+            return;
+        }
+        if !self.is_transmitting() {
+            return;
+        }
+        let digital_active = self
+            .digital
+            .iter()
+            .any(|out| matches!(out.tx.state(), TxState::Pending | TxState::Live));
+        if !self.has_radio
+            && !self.digital.is_empty()
+            && !digital_active
+            && !self
+                .digital
+                .iter()
+                .any(|out| matches!(out.tx.state(), TxState::Finished))
+        {
+            *self.error.lock() = Some("No queda ningún canal Zello transmitiendo".into());
+            self.stop();
+        } else if !self.open_microphone
+            && (self.progress.is_empty() || outputs_finished(&self.progress))
+        {
+            // A pending network response must never extend the RF carrier.
+            self.serial.clear();
+            if !digital_active {
+                self.stop();
+            }
         }
     }
 
@@ -276,6 +429,16 @@ impl AudioEngine {
         open_microphone: bool,
         use_ptt: bool,
     ) -> Result<()> {
+        self.digital.clear();
+        self.skipped.clear();
+        self.demo = settings.demo_mode;
+        self.has_radio = settings
+            .channels
+            .iter()
+            .any(|channel| channel.zello.is_none());
+        // A network worker finishing the previous press must never see a new TX flag.
+        self.transmitting = Arc::new(AtomicBool::new(false));
+        self.error = Arc::new(Mutex::new(None));
         if settings.channels.is_empty() {
             return Err(anyhow!("Selecciona al menos un canal"));
         }
@@ -287,10 +450,20 @@ impl AudioEngine {
         let mut inputs: HashMap<String, (Device, Vec<MicTarget>)> = HashMap::new();
         let mut first_input = None;
         for channel in &settings.channels {
-            let output = find_output(&host, channel.output_device.as_deref())
-                .map_err(|error| anyhow!("Salida de '{}': {error}", channel.name))?;
-            let output_key = device_key(&output)?;
-            bindings.push((output_key, channel.ptt_port.clone()));
+            let destination = if channel.zello.is_some() {
+                match self.zello.prepare(channel, settings.demo_mode) {
+                    Ok(target) => Destination::Digital(channel.id, channel.name.clone(), target),
+                    Err(err) => {
+                        self.skipped.push(format!("{} · {err}", channel.name));
+                        continue;
+                    }
+                }
+            } else {
+                let output = find_output(&host, channel.output_device.as_deref())
+                    .map_err(|error| anyhow!("Salida de '{}': {error}", channel.name))?;
+                bindings.push((device_key(&output)?, channel.ptt_port.clone()));
+                Destination::Physical(output)
+            };
             let input_name = if open_microphone {
                 let input = find_input(&host, channel.input_device.as_deref())
                     .map_err(|error| anyhow!("Micrófono de '{}': {error}", channel.name))?;
@@ -305,7 +478,13 @@ impl AudioEngine {
             if outputs.is_empty() {
                 first_input = input_name.clone();
             }
-            outputs.push((output, input_name));
+            outputs.push((destination, input_name));
+        }
+        if outputs.is_empty() {
+            return Err(anyhow!(
+                "Ningún canal Zello disponible. {}",
+                self.skipped.join(" / ")
+            ));
         }
         // Include actual default-device resolution, not only the configured names.
         validate_route_bindings(&bindings, use_ptt && !settings.demo_mode)?;
@@ -314,48 +493,45 @@ impl AudioEngine {
                 .map_err(|error| anyhow!("Monitor: {error}"))?;
             let monitor_key = device_key(&monitor)?;
             if !bindings.iter().any(|(output, _)| output == &monitor_key) {
-                outputs.push((monitor, first_input));
+                outputs.push((Destination::Physical(monitor), first_input));
             }
         }
 
         // Build every stream and load WAVs before asserting any radio PTT line.
-        for (device, input_name) in outputs {
-            let supported = device.default_output_config()?;
-            let format = supported.sample_format();
-            let config: StreamConfig = supported.config();
-            let rate = config.sample_rate as usize;
-            let queue = Arc::new(Mutex::new(VecDeque::with_capacity(rate)));
-            let state = OutputState {
-                segments: button_segments(
-                    selected,
-                    rate,
-                    if use_ptt { settings.prekey_ms } else { 0 },
-                )?,
-                segment: 0,
-                position: 0,
-                phase_radians: 0.0,
-                tone_volume: settings.tone_volume.clamp(0.0, 1.0) * 0.45,
-                microphone_volume: settings.microphone_volume.clamp(0.0, 2.0),
-                microphone_started: false,
-                completed_buttons: 0,
-                mic_queue: Arc::clone(&queue),
-                open_microphone,
+        let mut digital = Vec::new();
+        for (destination, input_name) in outputs {
+            let supported = match &destination {
+                Destination::Physical(device) => Some(device.default_output_config()?),
+                Destination::Digital(..) => None,
             };
+            let rate = supported
+                .as_ref()
+                .map_or(zello::RATE, |c| c.sample_rate() as usize);
+            let state = OutputState::prepare(selected, &settings, rate, open_microphone, use_ptt)?;
+            let queue = state.mic_queue.clone();
             let progress = Arc::new(OutputProgress {
                 phase: AtomicU8::new(PHASE_TONES),
                 completed_buttons: AtomicUsize::new(0),
             });
-            self.output_streams.push(build_output(
-                &device,
-                config,
-                format,
-                rate,
-                state,
-                Arc::clone(&self.transmitting),
-                Arc::clone(&progress),
-                Arc::clone(&self.error),
-            )?);
-            self.progress.push(progress);
+            match destination {
+                Destination::Physical(device) => {
+                    let supported = supported.unwrap();
+                    self.output_streams.push(build_output(
+                        &device,
+                        supported.config(),
+                        supported.sample_format(),
+                        rate,
+                        state,
+                        self.transmitting.clone(),
+                        progress.clone(),
+                        self.error.clone(),
+                    )?);
+                    self.progress.push(progress);
+                }
+                Destination::Digital(id, name, target) => {
+                    digital.push((id, name, target, state, progress));
+                }
+            }
             if let Some(name) = input_name {
                 inputs.get_mut(&name).unwrap().1.push(MicTarget {
                     output_rate: rate,
@@ -409,6 +585,27 @@ impl AudioEngine {
         }
         for stream in &self.output_streams {
             stream.play()?;
+        }
+        for (id, name, target, state, progress) in digital {
+            let state = Arc::new(Mutex::new(state));
+            let flag = self.transmitting.clone();
+            let phase = progress.clone();
+            let result = target.start(move |samples| {
+                fill_output(samples, 1, zello::RATE, &state, &flag, &phase);
+                !flag.load(Ordering::Relaxed) || phase.phase.load(Ordering::Relaxed) == PHASE_IDLE
+            });
+            match result {
+                Ok(tx) => self.digital.push(DigitalOutput {
+                    id,
+                    name,
+                    progress,
+                    tx,
+                }),
+                Err(error) => self.skipped.push(format!("{name} · {error}")),
+            }
+        }
+        if !self.has_radio && self.digital.is_empty() {
+            return Err(anyhow!("No se pudo iniciar Zello Work"));
         }
         Ok(())
     }
@@ -896,6 +1093,135 @@ mod tests {
         })
     }
 
+    fn mobile() -> CommunicationChannel {
+        CommunicationChannel {
+            name: "Móviles".into(),
+            zello: Some(crate::model::ZelloConfig {
+                network: "ensayo".into(),
+                username: "gateway".into(),
+                channel: "General".into(),
+            }),
+            // Even stale values in a hand-edited file must be ignored.
+            ptt_port: Some("COM_NO_USAR".into()),
+            output_device: Some("cpal-id:no-existe".into()),
+            input_device: Some("cpal-id:no-existe".into()),
+            ..Default::default()
+        }
+    }
+
+    fn settings(channel: CommunicationChannel) -> TransmissionConfig {
+        TransmissionConfig {
+            channels: vec![channel],
+            monitor_device: None,
+            demo_mode: true,
+            prekey_ms: 300,
+            tone_volume: 0.7,
+            microphone_volume: 1.0,
+        }
+    }
+
+    #[test]
+    fn zello_only_demo_completes_without_a_sound_card_port_or_network() {
+        let mut engine = AudioEngine::new();
+        let mut config = AppConfig::default();
+        config.demo_mode = true;
+        config.channels = vec![mobile()];
+        engine.configure_zello(&config, &HashMap::new());
+        let button = DispatchButton {
+            tone_a_ms: 40,
+            tone_b_ms: 40,
+            ..Default::default()
+        };
+        engine
+            .play_buttons(&[button], settings(config.channels[0].clone()), false)
+            .unwrap();
+        assert!(engine.output_streams.is_empty() && engine.input_streams.is_empty());
+        assert!(engine.serial.is_empty() && engine.needs_polling());
+        let start = std::time::Instant::now();
+        while engine.is_transmitting() && start.elapsed() < Duration::from_secs(3) {
+            engine.finish_if_complete();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(engine.completed_buttons(), 1);
+        assert!(!engine.is_transmitting() && !engine.needs_polling());
+        assert!(engine.zello_warning().is_none());
+    }
+
+    #[test]
+    fn offline_zello_only_fails_before_opening_any_device() {
+        let mut engine = AudioEngine::new();
+        let mut config = AppConfig::default();
+        config.channels = vec![mobile()];
+        engine.configure_zello(&config, &HashMap::new());
+        let mut tx = settings(config.channels[0].clone());
+        tx.demo_mode = false;
+        assert!(
+            engine
+                .start_push_to_talk(tx)
+                .unwrap_err()
+                .to_string()
+                .contains("contraseña")
+        );
+        assert!(!engine.needs_polling());
+        assert!(!engine.is_transmitting());
+        assert!(engine.zello_warning().unwrap().contains("Móviles"));
+    }
+
+    #[test]
+    fn radio_and_zello_render_identical_qcii_wav_and_shared_voice_before_encoding() {
+        let path = std::env::temp_dir().join(format!("cbt-{}.wav", Uuid::new_v4()));
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 24_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for _ in 0..2400 {
+            writer.write_sample(8192_i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let buttons = [
+            DispatchButton::default(),
+            DispatchButton {
+                mode: ButtonMode::Audio,
+                audio_path: Some(path.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        ];
+        let settings = settings(mobile());
+        let live = Arc::new(AtomicBool::new(true));
+        let mut results = Vec::new();
+        for (rate, size) in [(48_000, 512), (48_000, 256), (zello::RATE, 960)] {
+            let state = OutputState::prepare(&buttons, &settings, rate, true, true).unwrap();
+            let queue = state.mic_queue.clone();
+            let state = Arc::new(Mutex::new(state));
+            let progress = progress();
+            // 300 ms pre-key, 1 s A, 1 s B, 200 ms, 100 ms WAV, 200 ms.
+            let mut audio = vec![0.0; rate * 28 / 10 + 1];
+            for chunk in audio.chunks_mut(size) {
+                fill_output(chunk, 1, rate, &state, &live, &progress);
+            }
+            assert_eq!(progress.completed_buttons.load(Ordering::Relaxed), 2);
+            assert_eq!(progress.phase.load(Ordering::Relaxed), PHASE_MICROPHONE);
+            queue.lock().extend([0.3, -0.2]);
+            let mut voice = [0.0; 2];
+            fill_output(&mut voice, 1, rate, &state, &live, &progress);
+            assert_eq!(voice, [0.3, -0.2]);
+            assert!(audio[..14_400].iter().all(|v| *v == 0.0));
+            assert!(audio[14_400..62_400].iter().any(|v| *v > 0.3));
+            assert!(audio[62_400..110_400].iter().any(|v| *v > 0.3));
+            assert!(audio[120_000..124_800].iter().all(|v| *v > 0.07));
+            results.push(audio);
+        }
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(results[0], results[1]);
+        assert_eq!(results[0], results[2]);
+    }
+
     #[test]
     fn explicit_missing_device_never_falls_back_to_default() {
         let fallback_called = std::cell::Cell::new(false);
@@ -1131,6 +1457,82 @@ mod tests {
     }
 
     type PttEvents = Arc<Mutex<Vec<(String, &'static str, bool)>>>;
+
+    #[test]
+    fn zello_cannot_extend_radio_carrier_or_abort_a_working_radio() {
+        for voice in [false, true] {
+            let mut engine = AudioEngine::new();
+            let events: PttEvents = Arc::default();
+            engine.serial = key_ports(&["COM4".into(), "COM5".into()], |name| {
+                Ok(Box::new(MockPtt {
+                    name: name.into(),
+                    events: events.clone(),
+                    fail_activation: false,
+                }))
+            })
+            .unwrap();
+            engine.open_microphone = voice;
+            engine.has_radio = true;
+            engine.transmitting.store(true, Ordering::Relaxed);
+            engine.progress = vec![Arc::default(), Arc::default()];
+            let state = if voice {
+                TxState::Failed("Desconectado".into())
+            } else {
+                TxState::Pending
+            };
+            engine.digital.push(DigitalOutput {
+                id: Uuid::new_v4(),
+                name: "Móviles".into(),
+                tx: zello::Transmission::simulated(state),
+                progress: progress(),
+            });
+            engine.finish_if_complete();
+            assert!(engine.is_transmitting());
+            assert_eq!(engine.serial.len(), if voice { 2 } else { 0 });
+            assert_eq!(engine.zello_warning().is_some(), voice);
+            engine.stop();
+            if !voice {
+                assert!(
+                    engine
+                        .zello_warning()
+                        .unwrap()
+                        .contains("antes de que Zello")
+                );
+            }
+            assert_eq!(
+                events
+                    .lock()
+                    .iter()
+                    .filter(|e| e.1 == "RTS" && !e.2)
+                    .count(),
+                2
+            );
+            assert!(!engine.needs_polling());
+        }
+    }
+
+    #[test]
+    fn losing_the_only_digital_destination_stops_voice_even_with_monitor() {
+        let mut engine = AudioEngine::new();
+        engine.open_microphone = true;
+        engine.transmitting.store(true, Ordering::Relaxed);
+        engine.progress.push(progress());
+        engine.progress[0]
+            .completed_buttons
+            .store(1, Ordering::Relaxed);
+        engine.digital.push(DigitalOutput {
+            id: Uuid::new_v4(),
+            name: "Móviles".into(),
+            tx: zello::Transmission::simulated(TxState::Failed("Interrumpido".into())),
+            progress: progress(),
+        });
+        assert_eq!(engine.completed_buttons(), 0);
+        engine.finish_if_complete();
+        assert!(!engine.is_transmitting());
+        assert!(engine.take_error().is_some());
+        assert!(engine.zello_warning().unwrap().contains("Interrumpido"));
+    }
+
     struct MockPtt {
         name: String,
         events: PttEvents,
